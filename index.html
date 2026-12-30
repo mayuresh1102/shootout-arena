@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090d18">
+  <title>Shootout Arena — Multiplayer</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="./"><span class="brand-mark">✦</span> SHOOTOUT <b>ARENA</b></a>
+      <div class="connection"><span id="connectionDot"></span><span id="connectionText">Connecting…</span></div>
+    </header>
+
+    <section id="homeScreen" class="screen home-screen">
+      <div class="hero-copy">
+        <p class="eyebrow">ONLINE MULTIPLAYER · 2–4 PLAYERS</p>
+        <h1>ENTER THE<br><span>ARENA.</span></h1>
+        <p class="intro">Team up with friends or settle it in a free-for-all. Create a room, share the code, and fight to be the last player standing.</p>
+      </div>
+      <div class="panel lobby-panel">
+        <label for="playerName">YOUR PLAYER NAME</label>
+        <input id="playerName" maxlength="16" placeholder="Enter a name" autocomplete="nickname">
+        <button id="createBtn" class="button primary">CREATE A ROOM <span>↗</span></button>
+        <div class="or-divider"><span>OR JOIN A ROOM</span></div>
+        <label for="roomCodeInput">ROOM CODE</label>
+        <input id="roomCodeInput" class="code-input" maxlength="6" placeholder="ABC123" autocomplete="off">
+        <button id="joinBtn" class="button secondary">JOIN ROOM</button>
+        <p id="homeMessage" class="message" role="status"></p>
+        <p class="small-note">You need a name to play. Maximum 4 players per room.</p>
+      </div>
+    </section>
+
+    <section id="lobbyScreen" class="screen hidden">
+      <div class="section-heading">
+        <div><p class="eyebrow">GET YOUR CREW READY</p><h2>ROOM LOBBY</h2></div>
+        <div class="room-code-wrap"><span>ROOM CODE</span><button id="copyCodeBtn" class="room-code">------ ⧉</button></div>
+      </div>
+      <div class="panel lobby-content">
+        <div class="player-list-heading"><span>PLAYERS</span><span id="playerCount">0 / 4</span></div>
+        <div id="lobbyPlayers" class="player-list"></div>
+        <div class="lobby-actions">
+          <p id="lobbyMessage" class="message">Waiting for players to join…</p>
+          <button id="startBtn" class="button primary hidden">START MATCH</button>
+          <button id="leaveLobbyBtn" class="button secondary">LEAVE ROOM</button>
+        </div>
+        <p class="small-note">Share the room code with friends. The host can start when at least 2 players have joined.</p>
+      </div>
+    </section>
+
+    <section id="gameScreen" class="screen hidden">
+      <div class="game-heading">
+        <div><p class="eyebrow">LAST PLAYER STANDING WINS</p><h2>LIVE MATCH</h2></div>
+        <div class="match-meta"><span>ROOM <b id="gameRoomCode">------</b></span><button id="leaveGameBtn" class="button small secondary">LEAVE</button></div>
+      </div>
+      <div class="game-layout">
+        <div class="arena-wrap">
+          <canvas id="arena" width="960" height="600" aria-label="Shooter game arena"></canvas>
+          <div id="gameOverlay" class="game-overlay hidden">
+            <p class="eyebrow">MATCH COMPLETE</p><h2 id="winnerText">VICTORY</h2>
+            <p id="winnerSubtext">The arena has a champion.</p>
+            <button id="backLobbyBtn" class="button primary">BACK TO LOBBY</button>
+          </div>
+        </div>
+        <aside class="panel scoreboard">
+          <div class="player-list-heading"><span>LEADERBOARD</span><span>HP / SCORE</span></div>
+          <div id="scoreboardPlayers" class="score-list"></div>
+          <div class="controls">
+            <p class="eyebrow">CONTROLS</p>
+            <p><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> or arrow keys to move</p>
+            <p><kbd>MOUSE</kbd> aim · <kbd>CLICK</kbd> shoot</p>
+            <p class="mobile-hint">On touchscreens, drag on the arena to move and tap to shoot.</p>
+          </div>
+        </aside>
+      </div>
+      <p id="gameMessage" class="message game-message"></p>
+    </section>
+    <footer>SHOOTOUT ARENA <span>·</span> PLAY FAIR. HAVE FUN.</footer>
+  </main>
+  <script type="module" src="./game.js"></script>
+</body>
+</html>
