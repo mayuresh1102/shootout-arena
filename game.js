@@ -24,6 +24,7 @@ const COLORS = ["#55e0d0", "#ff9c54", "#9e8bff", "#ff6685"];
 const WORLD = { w: 960, h: 600 };
 let app, auth, db, uid = null, roomCode = null, roomData = null, isHost = false;
 let firebaseConnected = false, authReady = false, startupAuthPromise = null;
+let authConnectionError = null, databaseConnectionError = null;
 let unsubscribeRoom = null, frameId = null, lastWrite = 0, lastHostTick = 0, presenceTimer = null;
 let hostSimulationBusy = false;
 const MAX_PLAYERS = 4;
@@ -549,6 +550,14 @@ $("backLobbyBtn").addEventListener("click", async () => {
 $("playerName").value = localStorage.getItem("shootoutName") || "";
 $("playerName").addEventListener("change", e => localStorage.setItem("shootoutName",cleanName(e.target.value)));
 function updateConnectionStatus() {
+  if (authConnectionError) {
+    setConnection(false, authConnectionError);
+    return;
+  }
+  if (databaseConnectionError) {
+    setConnection(false, databaseConnectionError);
+    return;
+  }
   if (!authReady) {
     setConnection(false, "Signing in to multiplayer…");
     return;
@@ -572,32 +581,42 @@ try {
     // Report "Connected" only after both are ready.
     onValue(ref(db, ".info/connected"), snapshot => {
       firebaseConnected = snapshot.val() === true;
+      databaseConnectionError = null;
       updateConnectionStatus();
     }, error => {
       firebaseConnected = false;
-      setConnection(false, readableError(error, "connect"));
+      databaseConnectionError = readableError(error, "connect");
+      updateConnectionStatus();
       console.error("Firebase connection monitor failed:", error);
     });
 
     onAuthStateChanged(auth, user => {
       authReady = !!user;
-      if (user) uid = user.uid;
+      if (user) {
+        uid = user.uid;
+        authConnectionError = null;
+      } else if (!startupAuthPromise) {
+        authConnectionError = null;
+      }
       updateConnectionStatus();
     }, error => {
       authReady = false;
-      setConnection(false, readableError(error, "authenticate"));
+      authConnectionError = readableError(error, "authenticate");
+      updateConnectionStatus();
       console.error("Firebase authentication state failed:", error);
     });
 
     // Sign in immediately on page load instead of waiting for Create/Join.
-    startupAuthPromise = signInAnonymously(auth).then(credential => {
+    startupAuthPromise = (auth.currentUser ? Promise.resolve({ user: auth.currentUser }) : signInAnonymously(auth)).then(credential => {
       uid = credential.user.uid;
       authReady = true;
+      authConnectionError = null;
       updateConnectionStatus();
       return credential;
     }).catch(error => {
       authReady = false;
-      setConnection(false, readableError(error, "authenticate"));
+      authConnectionError = readableError(error, "authenticate");
+      updateConnectionStatus();
       console.error("Anonymous sign-in failed:", error);
       return null;
     });
