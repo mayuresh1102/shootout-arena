@@ -23,7 +23,7 @@ const $ = (id) => document.getElementById(id);
 const COLORS = ["#55e0d0", "#ff9c54", "#9e8bff", "#ff6685"];
 const WORLD = { w: 960, h: 600 };
 let app, auth, db, uid = null, roomCode = null, roomData = null, isHost = false;
-let unsubscribeRoom = null, frameId = null, lastWrite = 0, lastHostTick = 0;
+let unsubscribeRoom = null, frameId = null, lastWrite = 0, lastHostTick = 0, presenceTimer = null;
 let keys = {}, pointer = { x: 480, y: 300, down: false }, localBullets = new Set();
 let lastShot = 0, touchOrigin = null, gameStartedAt = 0;
 const canvas = $("arena"), ctx = canvas.getContext("2d");
@@ -62,6 +62,18 @@ function getPlayerStart(index) {
 }
 function playerEntries(data = roomData) { return Object.entries((data && data.players) || {}); }
 function currentPlayer() { return roomData && roomData.players && roomData.players[uid]; }
+function startPresenceHeartbeat() {
+  if (presenceTimer) clearInterval(presenceTimer);
+  const sendPresence = () => {
+    if (roomCode && uid) update(playerPath(), { lastSeen: Date.now() }).catch(() => {});
+  };
+  sendPresence();
+  presenceTimer = setInterval(sendPresence, 10000);
+}
+function stopPresenceHeartbeat() {
+  if (presenceTimer) clearInterval(presenceTimer);
+  presenceTimer = null;
+}
 
 async function createRoom() {
   message("homeMessage", "");
@@ -77,10 +89,11 @@ async function createRoom() {
     const spot = getPlayerStart(0);
     await set(roomPath(), {
       code, host: uid, status: "lobby", createdAt: Date.now(),
-      players: { [uid]: { uid, name, color: COLORS[0], x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0 } },
+      players: { [uid]: { uid, name, color: COLORS[0], x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0, lastSeen: Date.now() } },
       bullets: {}
     });
     await onDisconnect(playerPath()).remove();
+    startPresenceHeartbeat();
     listenToRoom();
     showScreen("lobbyScreen");
   } catch (error) { message("homeMessage", error.message || "Could not create room."); }
@@ -96,29 +109,53 @@ async function joinRoom() {
     roomCode = code;
     const snapshot = await get(roomPath());
     if (!snapshot.exists()) throw new Error("Room not found. Check the code and try again.");
-    const data = snapshot.val();
-    if (data.status !== "lobby") throw new Error("This match has already started.");
-    const entries = Object.keys(data.players || {});
-    if (entries.length >= 4 && !data.players[uid]) throw new Error("This room is full (4 players maximum).");
-    const index = entries.length;
-    const spot = getPlayerStart(index);
+    if (snapshot.val().status !== "lobby") throw new Error("This match has already started.");
+
     const tx = await runTransaction(roomPath(), current => {
       if (!current || current.status !== "lobby") return;
       current.players = current.players || {};
-      if (!current.players[uid] && Object.keys(current.players).length >= 4) return;
-      if (!current.players[uid]) current.players[uid] = {
-        uid, name: cleanName($("playerName").value), color: COLORS[index % COLORS.length],
-        x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0
-      };
+      const now = Date.now();
+
+      // Remove players whose presence heartbeat has expired.
+      Object.keys(current.players).forEach(id => {
+        const player = current.players[id];
+        if (!player.lastSeen || now - player.lastSeen > 45000) delete current.players[id];
+      });
+
+      // Transfer host role if the previous host has disconnected.
+      if (!current.players[current.host]) current.host = uid;
+
+      if (!current.players[uid]) {
+        const entries = Object.values(current.players);
+        if (entries.length >= 4) return;
+        const index = entries.length;
+        const spot = getPlayerStart(index);
+        current.players[uid] = {
+          uid, name: cleanName($("playerName").value),
+          color: COLORS[index % COLORS.length],
+          x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0,
+          lastSeen: now
+        };
+      } else {
+        current.players[uid].lastSeen = now;
+      }
       return current;
     });
-    if (!tx.committed || !tx.snapshot.child("players").child(uid).exists()) throw new Error("Could not join. The room may be full or already started.");
-    isHost = tx.snapshot.val().host === uid;
+
+    const joinedRoom = tx.snapshot.val();
+    if (!tx.committed || !joinedRoom || !joinedRoom.players || !joinedRoom.players[uid]) {
+      throw new Error("This room currently has 4 active players. Ask someone to leave or try another room.");
+    }
+    isHost = joinedRoom.host === uid;
     await onDisconnect(playerPath()).remove();
+    startPresenceHeartbeat();
     listenToRoom();
     showScreen("lobbyScreen");
-  } catch (error) { message("homeMessage", error.message || "Could not join room."); }
-  finally { $("joinBtn").disabled = false; }
+  } catch (error) {
+    message("homeMessage", error.message || "Could not join room.");
+  } finally {
+    $("joinBtn").disabled = false;
+  }
 }
 function listenToRoom() {
   if (unsubscribeRoom) unsubscribeRoom();
@@ -182,6 +219,7 @@ async function startMatch() {
 async function leaveRoom() {
   stopGameLoop();
   if (unsubscribeRoom) { unsubscribeRoom(); unsubscribeRoom = null; }
+  stopPresenceHeartbeat();
   if (roomCode && uid) {
     if (isHost) await remove(roomPath());
     else await remove(playerPath());
