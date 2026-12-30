@@ -24,6 +24,10 @@ const COLORS = ["#55e0d0", "#ff9c54", "#9e8bff", "#ff6685"];
 const WORLD = { w: 960, h: 600 };
 let app, auth, db, uid = null, roomCode = null, roomData = null, isHost = false;
 let unsubscribeRoom = null, frameId = null, lastWrite = 0, lastHostTick = 0, presenceTimer = null;
+let hostSimulationBusy = false;
+const MAX_PLAYERS = 4;
+const PRESENCE_INTERVAL_MS = 15000;
+const PLAYER_TIMEOUT_MS = 90000;
 let keys = {}, pointer = { x: 480, y: 300, down: false }, localBullets = new Set();
 let lastShot = 0, touchOrigin = null, gameStartedAt = 0;
 const canvas = $("arena"), ctx = canvas.getContext("2d");
@@ -36,6 +40,25 @@ function showScreen(id) {
   ["homeScreen", "lobbyScreen", "gameScreen"].forEach(name => $(name).classList.toggle("hidden", name !== id));
 }
 function message(id, text) { $(id).textContent = text || ""; }
+function readableError(error, action = "connect") {
+  const code = String((error && error.code) || "").toLowerCase();
+  const raw = String((error && error.message) || error || "Unknown error");
+  if (code.includes("invalid-api-key") || raw.toLowerCase().includes("api-key-not-valid"))
+    return "Firebase API key is invalid. Copy the Web API key from Firebase Project settings → General → Your apps.";
+  if (code.includes("unauthorized-domain") || raw.toLowerCase().includes("unauthorized domain"))
+    return "This website domain is not authorized. Add mayuresh1102.github.io in Firebase Authentication → Settings → Authorized domains.";
+  if (code.includes("operation-not-allowed") || raw.toLowerCase().includes("operation-not-allowed"))
+    return "Anonymous sign-in is disabled. Enable it in Firebase Authentication → Sign-in method.";
+  if (code.includes("permission-denied") || raw.toLowerCase().includes("permission_denied") || raw.toLowerCase().includes("permission denied"))
+    return "Firebase denied this action. Check Realtime Database rules and confirm Anonymous Authentication is enabled.";
+  if (code.includes("network-request-failed") || raw.toLowerCase().includes("network error"))
+    return "Network connection failed. Check your internet connection and refresh the game.";
+  if (code.includes("too-many-requests"))
+    return "Firebase temporarily blocked repeated sign-in attempts. Wait a little, then refresh and try again.";
+  if (raw.toLowerCase().includes("disconnected"))
+    return "Connection to Firebase was lost. Check your internet connection and rejoin the room.";
+  return raw || (action === "join" ? "Could not join the room." : "Could not connect to Firebase.");
+}
 function configReady() {
   return firebaseConfig.apiKey !== "YOUR_API_KEY" &&
     firebaseConfig.databaseURL.indexOf("YOUR_DATABASE_NAME") === -1 &&
@@ -60,15 +83,31 @@ function getPlayerStart(index) {
   const spots = [{x:150,y:130},{x:810,y:130},{x:150,y:470},{x:810,y:470}];
   return spots[index % spots.length];
 }
-function playerEntries(data = roomData) { return Object.entries((data && data.players) || {}); }
+function playerEntries(data = roomData) {
+  return Object.entries((data && data.players) || {}).filter(([id, player]) =>
+    player && typeof player === "object" && player.uid === id
+  );
+}
 function currentPlayer() { return roomData && roomData.players && roomData.players[uid]; }
+async function touchOwnPresence() {
+  if (!roomCode || !uid || !db) return false;
+  try {
+    const result = await runTransaction(playerPath(), player => {
+      // Never recreate a player removed by timeout or an explicit leave.
+      if (!player || player.uid !== uid) return;
+      player.lastSeen = Date.now();
+      return player;
+    }, { applyLocally: false });
+    return result.committed;
+  } catch (error) {
+    console.warn("Presence update failed:", error);
+    return false;
+  }
+}
 function startPresenceHeartbeat() {
   if (presenceTimer) clearInterval(presenceTimer);
-  const sendPresence = () => {
-    if (roomCode && uid) update(playerPath(), { lastSeen: Date.now() }).catch(() => {});
-  };
-  sendPresence();
-  presenceTimer = setInterval(sendPresence, 10000);
+  touchOwnPresence();
+  presenceTimer = setInterval(touchOwnPresence, PRESENCE_INTERVAL_MS);
 }
 function stopPresenceHeartbeat() {
   if (presenceTimer) clearInterval(presenceTimer);
@@ -76,25 +115,65 @@ function stopPresenceHeartbeat() {
 }
 let lobbyPruneTimer = null;
 function startLobbyPruning() {
-  if (lobbyPruneTimer) clearInterval(lobbyPruneTimer);
+  // Keep one timer. The room listener fires on every database write; resetting
+  // this timer there used to launch a fresh transaction on every room update.
+  if (lobbyPruneTimer || !roomCode || !uid || !isHost) return;
+  const code = roomCode;
   const prune = async () => {
-    if (!roomCode || !uid || !isHost || !roomData || roomData.status !== "lobby") return;
+    if (roomCode !== code || !uid || !isHost) return;
     try {
-      await runTransaction(roomPath(), room => {
+      await runTransaction(roomPath(code), room => {
         if (!room || room.status !== "lobby" || room.host !== uid) return;
-        room.players = room.players || {};
+        const players = room.players || {};
         const now = Date.now();
-        Object.keys(room.players).forEach(id => {
-          if (id === uid) { room.players[id].lastSeen = now; return; }
-          const lastSeen = Number(room.players[id].lastSeen || 0);
-          if (!lastSeen || now - lastSeen > 30000) delete room.players[id];
+        let changed = false;
+        Object.keys(players).forEach(id => {
+          const player = players[id];
+          const lastSeen = Number(player && player.lastSeen);
+          const malformed = !player || typeof player !== "object" || player.uid !== id;
+          const expired = !Number.isFinite(lastSeen) || lastSeen <= 0 || now - lastSeen > PLAYER_TIMEOUT_MS;
+          if (malformed || expired) { delete players[id]; changed = true; }
         });
+        if (!players[room.host]) {
+          const nextHost = Object.keys(players).sort((a, b) =>
+            Number(players[b].lastSeen || 0) - Number(players[a].lastSeen || 0) || a.localeCompare(b)
+          )[0];
+          if (!nextHost) return null;
+          room.host = nextHost;
+          changed = true;
+        }
+        if (!changed) return;
+        room.players = players;
         return room;
-      });
+      }, { applyLocally: false });
     } catch (error) { console.warn("Automatic lobby cleanup failed:", error); }
   };
   prune();
-  lobbyPruneTimer = setInterval(prune, 10000);
+  lobbyPruneTimer = setInterval(prune, 15000);
+}
+function stopLobbyPruning() {
+  if (lobbyPruneTimer) clearInterval(lobbyPruneTimer);
+  lobbyPruneTimer = null;
+}
+async function recoverHostIfNeeded() {
+  if (!roomCode || !uid || !roomData) return;
+  if (roomData.host && roomData.players && roomData.players[roomData.host]) return;
+  try {
+    await runTransaction(roomPath(), room => {
+      if (!room) return;
+      const players = room.players || {};
+      if (room.host && players[room.host]) return;
+      const now = Date.now();
+      const candidates = Object.entries(players).filter(([id, player]) => {
+        const seen = Number(player && player.lastSeen);
+        return player && player.uid === id && Number.isFinite(seen) &&
+          seen > 0 && now - seen <= PLAYER_TIMEOUT_MS;
+      }).sort((a, b) => Number(b[1].lastSeen) - Number(a[1].lastSeen) || a[0].localeCompare(b[0]));
+      if (!candidates.length) return;
+      room.host = candidates[0][0];
+      return room;
+    }, { applyLocally: false });
+  } catch (error) { console.warn("Host recovery failed:", error); }
 }
 function stopLobbyPruning() {
   if (lobbyPruneTimer) clearInterval(lobbyPruneTimer);
@@ -103,115 +182,135 @@ function stopLobbyPruning() {
 
 async function createRoom() {
   message("homeMessage", "");
+  let reservedCode = null;
   try {
     $("createBtn").disabled = true;
     await ensureAuth();
-    const name = cleanName($("playerName").value);
-    let code = makeCode();
-    let existing = await get(roomPath(code));
-    while (existing.exists()) { code = makeCode(); existing = await get(roomPath(code)); }
-    roomCode = code;
-    isHost = true;
+    const now = Date.now();
     const spot = getPlayerStart(0);
-    await set(roomPath(), {
-      code, host: uid, status: "lobby", createdAt: Date.now(),
-      players: { [uid]: { uid, name, color: COLORS[0], x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0, lastSeen: Date.now() } },
+    const room = {
+      host: uid, status: "lobby", createdAt: now,
+      players: { [uid]: {
+        uid, name: cleanName($("playerName").value), color: COLORS[0],
+        x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0, lastSeen: now
+      } },
       bullets: {}
-    });
+    };
+    // Reserve the random code transactionally to prevent rare code collisions.
+    for (let attempt = 0; attempt < 10 && !reservedCode; attempt++) {
+      const candidate = makeCode();
+      const result = await runTransaction(roomPath(candidate), current => {
+        if (current) return;
+        return { code: candidate, ...room };
+      }, { applyLocally: false });
+      if (result.committed) reservedCode = candidate;
+    }
+    if (!reservedCode) throw new Error("Could not reserve a unique room code. Please try again.");
+    roomCode = reservedCode;
+    isHost = true;
     await onDisconnect(playerPath()).remove();
     startPresenceHeartbeat();
-    startLobbyPruning();
     listenToRoom();
     showScreen("lobbyScreen");
-  } catch (error) { message("homeMessage", error.message || "Could not create room."); }
-  finally { $("createBtn").disabled = false; }
+    startLobbyPruning();
+  } catch (error) {
+    stopPresenceHeartbeat();
+    stopLobbyPruning();
+    if (reservedCode) remove(roomPath(reservedCode)).catch(() => {});
+    roomCode = null; roomData = null; isHost = false;
+    message("homeMessage", readableError(error, "create"));
+  } finally { $("createBtn").disabled = false; }
 }
 async function joinRoom() {
   message("homeMessage", "");
   const code = $("roomCodeInput").value.trim().toUpperCase();
   if (code.length !== 6) { message("homeMessage", "Enter the 6-character room code."); return; }
+  let joined = false;
   try {
     $("joinBtn").disabled = true;
     await ensureAuth();
-    roomCode = code;
-    const snapshot = await get(roomPath());
-    if (!snapshot.exists()) throw new Error("Room not found. Check the code and try again.");
-    if (snapshot.val().status !== "lobby") throw new Error("This match has already started.");
-
-    const tx = await runTransaction(roomPath(), current => {
+    const beforeJoin = await get(roomPath(code));
+    if (!beforeJoin.exists()) throw new Error("Room not found. Check the code and try again.");
+    if (beforeJoin.val().status !== "lobby") throw new Error("This match has already started.");
+    const name = cleanName($("playerName").value);
+    const tx = await runTransaction(roomPath(code), current => {
       if (!current || current.status !== "lobby") return;
       current.players = current.players || {};
       const now = Date.now();
-
-      // Remove players whose presence heartbeat has expired.
       Object.keys(current.players).forEach(id => {
         const player = current.players[id];
-        if (!player.lastSeen || now - player.lastSeen > 45000) delete current.players[id];
+        const seen = Number(player && player.lastSeen);
+        if (!player || typeof player !== "object" || player.uid !== id ||
+            !Number.isFinite(seen) || seen <= 0 || now - seen > PLAYER_TIMEOUT_MS) delete current.players[id];
       });
-
-      // Transfer host role if the previous host has disconnected.
-      if (!current.players[current.host]) current.host = uid;
-
-      if (!current.players[uid]) {
-        const entries = Object.values(current.players);
-        if (entries.length >= 4) return;
-        const index = entries.length;
-        const spot = getPlayerStart(index);
-        current.players[uid] = {
-          uid, name: cleanName($("playerName").value),
-          color: COLORS[index % COLORS.length],
-          x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0,
-          lastSeen: now
-        };
+      if (!current.players[current.host]) current.host = Object.keys(current.players)[0] || uid;
+      const existingPlayer = current.players[uid];
+      const count = Object.keys(current.players).length;
+      if (!existingPlayer && count >= MAX_PLAYERS) return;
+      if (existingPlayer) {
+        current.players[uid] = { ...existingPlayer, uid, name, lastSeen: now };
       } else {
-        current.players[uid].lastSeen = now;
+        const spot = getPlayerStart(count);
+        current.players[uid] = {
+          uid, name, color: COLORS[count % COLORS.length], x: spot.x, y: spot.y,
+          hp: 100, score: 0, alive: true, aim: 0, lastSeen: now
+        };
       }
       return current;
-    });
-
-    const joinedRoom = tx.snapshot.val();
-    if (!tx.committed || !joinedRoom || !joinedRoom.players || !joinedRoom.players[uid]) {
-      throw new Error("This room currently has 4 active players. Ask someone to leave or try another room.");
+    }, { applyLocally: false });
+    const joinedRoom = tx.snapshot && tx.snapshot.val();
+    if (!tx.committed) {
+      if (!joinedRoom) throw new Error("The room was removed. Ask the host to create a new room.");
+      if (joinedRoom.status !== "lobby") throw new Error("The match started before you could join.");
+      const now = Date.now();
+      const activeCount = Object.values(joinedRoom.players || {}).filter(player => {
+        const seen = Number(player && player.lastSeen);
+        return player && player.uid && Number.isFinite(seen) && seen > 0 && now - seen <= PLAYER_TIMEOUT_MS;
+      }).length;
+      if (activeCount >= MAX_PLAYERS) throw new Error("This room is full (4 active players). Ask someone to leave or try another room.");
+      throw new Error("Firebase did not save your player slot. Check your connection and Realtime Database rules, then try again.");
     }
+    if (!joinedRoom || !joinedRoom.players || !joinedRoom.players[uid]) throw new Error("Your player slot was not saved. Please try joining again.");
+    roomCode = code;
     isHost = joinedRoom.host === uid;
     await onDisconnect(playerPath()).remove();
     startPresenceHeartbeat();
-    if (isHost) startLobbyPruning();
     listenToRoom();
     showScreen("lobbyScreen");
+    joined = true;
+    if (isHost) startLobbyPruning();
   } catch (error) {
-    message("homeMessage", error.message || "Could not join room.");
-  } finally {
-    $("joinBtn").disabled = false;
-  }
+    if (!joined) { stopPresenceHeartbeat(); stopLobbyPruning(); roomCode = null; roomData = null; isHost = false; }
+    message("homeMessage", readableError(error, "join"));
+  } finally { $("joinBtn").disabled = false; }
 }
 function listenToRoom() {
   if (unsubscribeRoom) unsubscribeRoom();
   unsubscribeRoom = onValue(roomPath(), snapshot => {
     if (!snapshot.exists()) {
-      roomData = null;
-      stopGameLoop();
+      roomData = null; stopGameLoop(); stopPresenceHeartbeat(); stopLobbyPruning();
       showScreen("homeScreen");
-      message("homeMessage", "The room was closed.");
+      message("homeMessage", "The room was closed or removed.");
       return;
     }
     roomData = snapshot.val();
     isHost = roomData.host === uid;
     $("copyCodeBtn").textContent = roomCode + " ⧉";
     $("gameRoomCode").textContent = roomCode;
-    renderLobby();
-    renderScoreboard();
+    renderLobby(); renderScoreboard();
+    if (!roomData.host || !roomData.players || !roomData.players[roomData.host]) recoverHostIfNeeded();
     if (roomData.status === "playing" || roomData.status === "finished") {
-      showScreen("gameScreen");
-      if (roomData.status === "playing") { stopLobbyPruning(); startGameLoop(); }
-      else { stopLobbyPruning(); showWinner(roomData.winner); }
+      stopLobbyPruning(); showScreen("gameScreen");
+      if (roomData.status === "playing") startGameLoop(); else showWinner(roomData.winner);
     } else {
-      if (isHost) startLobbyPruning();
-      stopGameLoop();
-      $("gameOverlay").classList.add("hidden");
-      showScreen("lobbyScreen");
+      if (isHost) startLobbyPruning(); else stopLobbyPruning();
+      stopGameLoop(); $("gameOverlay").classList.add("hidden"); showScreen("lobbyScreen");
+      if (!currentPlayer()) {
+        stopPresenceHeartbeat();
+        message("lobbyMessage", "Your player session is no longer active. Return home and rejoin with room code " + roomCode + ".");
+      }
     }
-  }, error => message("lobbyMessage", "Connection error: " + error.message));
+  }, error => message("lobbyMessage", readableError(error, "listen")));
 }
 function renderLobby() {
   if (!roomData) return;
@@ -237,13 +336,32 @@ function renderLobby() {
   message("lobbyMessage", isHost ? (entries.length < 2 ? "Waiting for at least one more player…" : "Your crew is ready. Start the match!") : "Waiting for the host to start the match…");
 }
 async function startMatch() {
-  if (!isHost || playerEntries().length < 2) return;
-  const players = {};
-  playerEntries().forEach(([id, p], i) => {
-    const spot = getPlayerStart(i);
-    players[id] = { ...p, x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0 };
-  });
-  await update(roomPath(), { status: "playing", players, bullets: {}, winner: null, startedAt: Date.now() });
+  if (!isHost) return;
+  $("startBtn").disabled = true;
+  try {
+    const tx = await runTransaction(roomPath(), room => {
+      if (!room || room.host !== uid || room.status !== "lobby") return;
+      const now = Date.now();
+      const players = room.players || {};
+      Object.keys(players).forEach(id => {
+        const p = players[id], seen = Number(p && p.lastSeen);
+        if (!p || typeof p !== "object" || p.uid !== id || !Number.isFinite(seen) ||
+            seen <= 0 || now - seen > PLAYER_TIMEOUT_MS) delete players[id];
+      });
+      const ids = Object.keys(players);
+      if (ids.length < 2 || ids.length > MAX_PLAYERS) return;
+      ids.forEach((id, i) => {
+        const spot = getPlayerStart(i);
+        players[id] = { ...players[id], x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0 };
+      });
+      room.players = players; room.status = "playing"; room.bullets = {};
+      room.winner = null; room.startedAt = Date.now();
+      return room;
+    }, { applyLocally: false });
+    const result = tx.snapshot && tx.snapshot.val();
+    if (!tx.committed || !result || result.status !== "playing") throw new Error("At least 2 active players are required to start the match.");
+  } catch (error) { message("lobbyMessage", readableError(error, "start")); }
+  finally { $("startBtn").disabled = playerEntries().length < 2; }
 }
 async function leaveRoom() {
   stopGameLoop();
@@ -306,11 +424,12 @@ function moveLocalPlayer(now) {
   const aim = Math.atan2(pointer.y - p.y, pointer.x - p.x);
   if (now - lastWrite > 65 && (Math.abs(x-p.x) > .1 || Math.abs(y-p.y) > .1 || Math.abs(aim-(p.aim||0)) > .03)) {
     lastWrite = now;
-    update(playerPath(), { x, y, aim }).catch(() => {});
+    if (currentPlayer()) update(playerPath(), { x, y, aim }).catch(error => console.warn("Player movement update failed:", error));
   }
   if (pointer.down && now - lastShot > 280) shoot(p, aim, now);
 }
 function shoot(p, aim, now) {
+  if (!currentPlayer()) return;
   lastShot = now;
   const id = uid + "_" + now.toString(36) + "_" + Math.random().toString(36).slice(2,5);
   const bullet = { owner: uid, x: p.x + Math.cos(aim)*22, y: p.y + Math.sin(aim)*22, vx: Math.cos(aim)*8, vy: Math.sin(aim)*8, createdAt: Date.now() };
@@ -318,8 +437,10 @@ function shoot(p, aim, now) {
   set(ref(db, "rooms/" + roomCode + "/bullets/" + id), bullet).catch(() => {});
 }
 async function hostSimulation() {
-  if (!roomCode) return;
-  await runTransaction(roomPath(), room => {
+  if (!roomCode || hostSimulationBusy || !isHost) return;
+  hostSimulationBusy = true;
+  try {
+    await runTransaction(roomPath(), room => {
     if (!room || room.status !== "playing") return;
     room.players = room.players || {}; room.bullets = room.bullets || {};
     const bullets = room.bullets;
@@ -346,7 +467,11 @@ async function hostSimulation() {
       room.winner = alive.length ? alive[0][0] : null;
     }
     return room;
-  });
+    }, { applyLocally: false });
+  } catch (error) {
+    console.warn("Host game simulation failed:", error);
+    message("gameMessage", readableError(error, "simulation"));
+  } finally { hostSimulationBusy = false; }
 }
 function drawArena() {
   ctx.clearRect(0,0,WORLD.w,WORLD.h);
@@ -404,4 +529,7 @@ try {
     setConnection(true,"Firebase ready");
   }
 } catch(error) { setConnection(false,"Firebase configuration error"); console.error(error); }
-window.addEventListener("beforeunload", () => { if(unsubscribeRoom) unsubscribeRoom(); stopGameLoop(); });
+window.addEventListener("beforeunload", () => {
+  if (unsubscribeRoom) unsubscribeRoom();
+  stopGameLoop(); stopPresenceHeartbeat(); stopLobbyPruning();
+});
