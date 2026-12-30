@@ -23,6 +23,7 @@ const $ = (id) => document.getElementById(id);
 const COLORS = ["#55e0d0", "#ff9c54", "#9e8bff", "#ff6685"];
 const WORLD = { w: 960, h: 600 };
 let app, auth, db, uid = null, roomCode = null, roomData = null, isHost = false;
+let firebaseConnected = false, authReady = false, startupAuthPromise = null;
 let unsubscribeRoom = null, frameId = null, lastWrite = 0, lastHostTick = 0, presenceTimer = null;
 let hostSimulationBusy = false;
 const MAX_PLAYERS = 4;
@@ -66,9 +67,13 @@ function configReady() {
 }
 async function ensureAuth() {
   if (!configReady()) throw new Error("Add your Firebase web-app configuration in game.js first.");
-  if (auth.currentUser) { uid = auth.currentUser.uid; return uid; }
+  if (auth.currentUser) { uid = auth.currentUser.uid; authReady = true; return uid; }
+  if (startupAuthPromise) await startupAuthPromise;
+  if (auth.currentUser) { uid = auth.currentUser.uid; authReady = true; return uid; }
   const credential = await signInAnonymously(auth);
   uid = credential.user.uid;
+  authReady = true;
+  updateConnectionStatus();
   return uid;
 }
 function cleanName(value) {
@@ -543,14 +548,65 @@ $("backLobbyBtn").addEventListener("click", async () => {
 });
 $("playerName").value = localStorage.getItem("shootoutName") || "";
 $("playerName").addEventListener("change", e => localStorage.setItem("shootoutName",cleanName(e.target.value)));
-try {
-  if (!configReady()) setConnection(false,"Firebase setup required");
-  else {
-    app=initializeApp(firebaseConfig);auth=getAuth(app);db=getDatabase(app);
-    onAuthStateChanged(auth,user=>{if(user){uid=user.uid;setConnection(true,"Connected to multiplayer");}else setConnection(false,"Connecting…");});
-    setConnection(true,"Firebase ready");
+function updateConnectionStatus() {
+  if (!authReady) {
+    setConnection(false, "Signing in to multiplayer…");
+    return;
   }
-} catch(error) { setConnection(false,"Firebase configuration error"); console.error(error); }
+  if (!firebaseConnected) {
+    setConnection(false, "Connecting to database…");
+    return;
+  }
+  setConnection(true, "Connected to multiplayer");
+}
+
+try {
+  if (!configReady()) {
+    setConnection(false, "Firebase setup required");
+  } else {
+    app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getDatabase(app);
+
+    // Firebase Auth and Realtime Database are separate connections.
+    // Report "Connected" only after both are ready.
+    onValue(ref(db, ".info/connected"), snapshot => {
+      firebaseConnected = snapshot.val() === true;
+      updateConnectionStatus();
+    }, error => {
+      firebaseConnected = false;
+      setConnection(false, readableError(error, "connect"));
+      console.error("Firebase connection monitor failed:", error);
+    });
+
+    onAuthStateChanged(auth, user => {
+      authReady = !!user;
+      if (user) uid = user.uid;
+      updateConnectionStatus();
+    }, error => {
+      authReady = false;
+      setConnection(false, readableError(error, "authenticate"));
+      console.error("Firebase authentication state failed:", error);
+    });
+
+    // Sign in immediately on page load instead of waiting for Create/Join.
+    startupAuthPromise = signInAnonymously(auth).then(credential => {
+      uid = credential.user.uid;
+      authReady = true;
+      updateConnectionStatus();
+      return credential;
+    }).catch(error => {
+      authReady = false;
+      setConnection(false, readableError(error, "authenticate"));
+      console.error("Anonymous sign-in failed:", error);
+      return null;
+    });
+    updateConnectionStatus();
+  }
+} catch (error) {
+  setConnection(false, readableError(error, "initialize"));
+  console.error("Firebase initialization failed:", error);
+}
 window.addEventListener("beforeunload", () => {
   if (unsubscribeRoom) unsubscribeRoom();
   stopGameLoop(); stopPresenceHeartbeat(); stopLobbyPruning();
