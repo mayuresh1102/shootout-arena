@@ -271,13 +271,15 @@ async function joinRoom() {
       throw new Error("Firebase did not save your player slot. Check your connection and Realtime Database rules, then try again.");
     }
     if (!joinedRoom || !joinedRoom.players || !joinedRoom.players[uid]) throw new Error("Your player slot was not saved. Please try joining again.");
+    joined = true;
     roomCode = code;
     isHost = joinedRoom.host === uid;
-    await onDisconnect(playerPath()).remove();
+    // Disconnect cleanup is best-effort; the heartbeat timeout is the fallback.
+    try { await onDisconnect(playerPath()).remove(); }
+    catch (disconnectError) { console.warn("Could not register disconnect cleanup; presence timeout will clean up:", disconnectError); }
     startPresenceHeartbeat();
     listenToRoom();
     showScreen("lobbyScreen");
-    joined = true;
     if (isHost) startLobbyPruning();
   } catch (error) {
     if (!joined) { stopPresenceHeartbeat(); stopLobbyPruning(); roomCode = null; roomData = null; isHost = false; }
@@ -368,12 +370,17 @@ async function leaveRoom() {
   if (unsubscribeRoom) { unsubscribeRoom(); unsubscribeRoom = null; }
   stopPresenceHeartbeat();
   stopLobbyPruning();
-  if (roomCode && uid) {
-    if (isHost) await remove(roomPath());
-    else await remove(playerPath());
+  try {
+    if (roomCode && uid) {
+      if (isHost) await remove(roomPath());
+      else await remove(playerPath());
+    }
+  } catch (error) {
+    message("homeMessage", readableError(error, "leave"));
+  } finally {
+    roomCode = null; roomData = null; isHost = false; hostSimulationBusy = false;
+    showScreen("homeScreen");
   }
-  roomCode = null; roomData = null; isHost = false;
-  showScreen("homeScreen");
 }
 function renderScoreboard() {
   if (!roomData) return;
@@ -515,9 +522,24 @@ $("startBtn").addEventListener("click", startMatch);
 $("leaveLobbyBtn").addEventListener("click", leaveRoom);
 $("leaveGameBtn").addEventListener("click", leaveRoom);
 $("backLobbyBtn").addEventListener("click", async () => {
-  if (!isHost) { message("gameMessage","Only the host can start a new lobby."); return; }
-  const players={}; playerEntries().forEach(([id,p],i)=>{const s=getPlayerStart(i);players[id]={...p,x:s.x,y:s.y,hp:100,score:0,alive:true};});
-  await update(roomPath(),{status:"lobby",players,bullets:{},winner:null});
+  if (!isHost) { message("gameMessage", "Only the host can return the room to the lobby."); return; }
+  try {
+    const tx = await runTransaction(roomPath(), room => {
+      if (!room || room.host !== uid || room.status !== "finished") return;
+      const players = room.players || {};
+      const ids = Object.keys(players);
+      if (!ids.length || ids.length > MAX_PLAYERS) return;
+      ids.forEach((id, i) => {
+        const spot = getPlayerStart(i);
+        players[id] = { ...players[id], x: spot.x, y: spot.y, hp: 100, score: 0, alive: true, aim: 0, lastSeen: Date.now() };
+      });
+      room.players = players; room.status = "lobby"; room.bullets = {}; room.winner = null;
+      return room;
+    }, { applyLocally: false });
+    if (!tx.committed) throw new Error("The room could not return to the lobby. Refresh and try again.");
+  } catch (error) {
+    message("gameMessage", readableError(error, "back to lobby"));
+  }
 });
 $("playerName").value = localStorage.getItem("shootoutName") || "";
 $("playerName").addEventListener("change", e => localStorage.setItem("shootoutName",cleanName(e.target.value)));
