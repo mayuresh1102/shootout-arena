@@ -9,7 +9,7 @@ import { getDatabase, ref, set, get, update, remove, onValue, onDisconnect, runT
   4. Add your GitHub Pages domain to Authentication > Settings > Authorized domains.
 */
 const firebaseConfig = {
-  apiKey: "AIzaSyDlowcVhSKxpV-F1mBaYyRiotQRo7LwKU",
+  apiKey: "AIzaSyDlowcVhSKxpV-FM1hBaYyRiotQRo7LwKU",
   authDomain: "shootout-arena.firebaseapp.com",
   databaseURL: "https://shootout-arena-default-rtdb.asia-southeast1.firebasedatabase.app",
   projectId: "shootout-arena",
