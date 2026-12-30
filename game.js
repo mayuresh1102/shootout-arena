@@ -74,6 +74,32 @@ function stopPresenceHeartbeat() {
   if (presenceTimer) clearInterval(presenceTimer);
   presenceTimer = null;
 }
+let lobbyPruneTimer = null;
+function startLobbyPruning() {
+  if (lobbyPruneTimer) clearInterval(lobbyPruneTimer);
+  const prune = async () => {
+    if (!roomCode || !uid || !isHost || !roomData || roomData.status !== "lobby") return;
+    try {
+      await runTransaction(roomPath(), room => {
+        if (!room || room.status !== "lobby" || room.host !== uid) return;
+        room.players = room.players || {};
+        const now = Date.now();
+        Object.keys(room.players).forEach(id => {
+          if (id === uid) { room.players[id].lastSeen = now; return; }
+          const lastSeen = Number(room.players[id].lastSeen || 0);
+          if (!lastSeen || now - lastSeen > 30000) delete room.players[id];
+        });
+        return room;
+      });
+    } catch (error) { console.warn("Automatic lobby cleanup failed:", error); }
+  };
+  prune();
+  lobbyPruneTimer = setInterval(prune, 10000);
+}
+function stopLobbyPruning() {
+  if (lobbyPruneTimer) clearInterval(lobbyPruneTimer);
+  lobbyPruneTimer = null;
+}
 
 async function createRoom() {
   message("homeMessage", "");
@@ -94,6 +120,7 @@ async function createRoom() {
     });
     await onDisconnect(playerPath()).remove();
     startPresenceHeartbeat();
+    startLobbyPruning();
     listenToRoom();
     showScreen("lobbyScreen");
   } catch (error) { message("homeMessage", error.message || "Could not create room."); }
@@ -149,6 +176,7 @@ async function joinRoom() {
     isHost = joinedRoom.host === uid;
     await onDisconnect(playerPath()).remove();
     startPresenceHeartbeat();
+    if (isHost) startLobbyPruning();
     listenToRoom();
     showScreen("lobbyScreen");
   } catch (error) {
@@ -175,9 +203,10 @@ function listenToRoom() {
     renderScoreboard();
     if (roomData.status === "playing" || roomData.status === "finished") {
       showScreen("gameScreen");
-      if (roomData.status === "playing") startGameLoop();
-      else showWinner(roomData.winner);
+      if (roomData.status === "playing") { stopLobbyPruning(); startGameLoop(); }
+      else { stopLobbyPruning(); showWinner(roomData.winner); }
     } else {
+      if (isHost) startLobbyPruning();
       stopGameLoop();
       $("gameOverlay").classList.add("hidden");
       showScreen("lobbyScreen");
@@ -220,6 +249,7 @@ async function leaveRoom() {
   stopGameLoop();
   if (unsubscribeRoom) { unsubscribeRoom(); unsubscribeRoom = null; }
   stopPresenceHeartbeat();
+  stopLobbyPruning();
   if (roomCode && uid) {
     if (isHost) await remove(roomPath());
     else await remove(playerPath());
