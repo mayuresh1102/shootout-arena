@@ -17,15 +17,15 @@ const $ = id => document.getElementById(id);
 const COLORS = ["#ff5f6d", "#4da3ff", "#ff9c54", "#55e0d0"];
 const TEAM = ["RED", "BLUE"], GOAL = 10;
 // speed px per 16ms, delay ms between shots, pellets, spread radians, bullet life ms
-const GUNS = [
-  { name: "RIFLE", dmg: 18, delay: 180, speed: 12, n: 1, spread: .05, life: 1000, len: 24 },
-  { name: "SHOTGUN", dmg: 14, delay: 750, speed: 11, n: 5, spread: .35, life: 350, len: 20 },
-  { name: "SNIPER", dmg: 75, delay: 1200, speed: 22, n: 1, spread: 0, life: 900, len: 34 },
-  { name: "SMG", dmg: 9, delay: 90, speed: 11, n: 1, spread: .16, life: 700, len: 16 }];
-const LEDGES = [[0,570,960,30],[90,440,200,18],[670,440,200,18],[370,350,220,18],[60,230,180,18],[720,230,180,18],[400,150,160,18]];
-const solid = (x, y) => LEDGES.some(([a, b, w, h]) => x > a && x < a + w && y > b && y < b + h);
-let gun = 0, body = null; const anim = {};
-const SPOTS = [[120,540],[840,540],[150,200],[810,200]];
+const SPOTS = [[60,540],[900,540],[60,200],[900,200]];
+const TEAMS = [["BLUE","#3fb8ff"],["ORANGE","#ff8a3d"]];
+// Stones: pass through from below and sides, land on top, block bullets and blasts. Last one is the ground.
+const STONES = [[110,460,200,28],[650,460,200,28],[380,370,200,30],[30,260,180,26],[750,260,180,26],[330,170,110,24],[520,170,110,24],[0,570,960,30]];
+// name, delay ms, damage, pellets, spread, speed
+const GUNS = [["RIFLE",170,18,1,.04,11],["SMG",90,9,1,.12,10],["SHOTGUN",750,13,6,.3,9],["SNIPER",1200,75,1,0,19]];
+const inStone = (x, y) => STONES.some(([a, b, w, h]) => x >= a && x <= a + w && y >= b && y <= b + h);
+const clear = (x, y, u, v) => { for (let i = 1; i < 20; i++) if (inStone(x + (u - x) * i / 20, y + (v - y) * i / 20)) return false; return true; };
+let body = null, gun = 0, lastFrame = 0;
 const WORLD = { w: 960, h: 600 };
 const MAX_PLAYERS = 4, TIMEOUT = 90000;
 let auth, db, uid = null, roomCode = null, roomData = null, isHost = false;
@@ -43,7 +43,7 @@ const playerEntries = (data = roomData) => Object.entries(data?.players || {}).f
 const me = () => roomData?.players?.[uid];
 const message = (id, text) => { $(id).textContent = text || ""; };
 const cleanName = v => v.trim().replace(/[<>]/g, "").slice(0, 16) || "Player";
-const fresh = i => ({ x: SPOTS[i % 4][0], y: SPOTS[i % 4][1], hp: 100, score: 0, alive: true, aim: 0, gun: 0, team: i % 2, respawnAt: 0, spawn: serverNow() });
+const fresh = i => ({ x: SPOTS[i % 4][0], y: SPOTS[i % 4][1], team: i % 2, color: TEAMS[i % 2][1], hp: 100, score: 0, deaths: 0, alive: true, aim: 0, gun: 0 });
 const newPlayer = (i) => ({ uid, name: cleanName($("playerName").value), color: COLORS[i % 4], ...fresh(i), lastSeen: serverNow() });
 
 function showScreen(id) {
@@ -163,7 +163,7 @@ function renderLobby() {
     const row = make("div", "player-row", ""), info = make("div", "player-info", "");
     const avatar = make("div", "avatar", p.name.slice(0, 1).toUpperCase());
     avatar.style.background = p.color;
-    info.append(make("strong", "", p.name), make("small", "", id === uid ? "You" : "Ready to play"));
+    info.append(make("strong", "", p.name), make("small", "", TEAMS[playerEntries().findIndex(e => e[0] === id) % 2][0] + " TEAM" + (id === uid ? " · You" : "")));
     row.append(avatar, info, make("span", "host-tag", id === roomData.host ? "HOST" : ""));
     $("lobbyPlayers").append(row);
   }
@@ -178,14 +178,14 @@ function renderScoreboard() {
     const row = make("div", "score-row", ""), track = make("div", "hp-track", ""), fill = make("div", "hp-fill", "");
     fill.style.width = p.hp + "%"; fill.style.background = p.color;
     track.append(fill);
-    row.append(make("strong", "", p.name + (id === uid ? " (YOU)" : "")), make("span", "", TEAM[p.team] + " · " + p.score + " KILLS"), track);
+    row.append(make("strong", "", p.name + (id === uid ? " (YOU)" : "")), make("span", "", TEAMS[p.team][0] + " · " + p.score + " KILLS"), track);
     $("scoreboardPlayers").append(row);
   }
 }
 async function startMatch() {
   const entries = playerEntries();
   if (!isHost || entries.length < 2) return;
-  const changes = { status: "playing", bullets: null, winner: null, teamScore: [0, 0] };
+  const changes = { status: "playing", bullets: null, winner: null, startedAt: serverNow() };
   entries.forEach(([id], i) => {
     for (const [k, v] of Object.entries(fresh(i))) changes["players/" + id + "/" + k] = v;
   });
@@ -202,13 +202,12 @@ async function leaveRoom() {
   exitRoom();
   try { await remove(path); } catch (e) { message("homeMessage", readableError(e)); }
 }
-function showWinner(team) {
-  stopLoop(); draw();
-  $("winnerText").textContent = team === me()?.team ? "VICTORY!" : (TEAM[team] || "NO") + " TEAM WINS";
-  $("winnerSubtext").textContent = "RED " + (roomData.teamScore?.[0] || 0) + " : " + (roomData.teamScore?.[1] || 0) + " BLUE";
+function showWinner(winner) {
+  stopLoop();
+  $("winnerText").textContent = winner === "draw" ? "DRAW!" : winner + " TEAM WINS!";
+  $("winnerSubtext").textContent = winner === TEAMS[me()?.team]?.[0] ? "Your squad takes it." : "Rematch soon?";
   $("gameOverlay").classList.remove("hidden");
 }
-
 function startLoop() { if (!frameId) frameId = requestAnimationFrame(loop); }
 function stopLoop() { if (frameId) cancelAnimationFrame(frameId); frameId = null; }
 function loop(now) {
@@ -219,125 +218,180 @@ function loop(now) {
   draw();
 }
 function movePlayer(now) {
-  const p = me();
-  const dt = Math.min(now - (body?.t ?? now - 16), 50) / 16; 
-  if (!p) return;
-  if (!body || body.spawn !== p.spawn) { body = { x: p.x, y: p.y, vy: 0, spawn: p.spawn }; gun = 0; }
-  body.t = now;
-  if (!p.alive) return;
-  const left = keys.a || keys.ArrowLeft || touch?.dx < -.3, right = keys.d || keys.ArrowRight || touch?.dx > .3;
-  const jet = keys.w || keys.ArrowUp || keys[" "] || touch?.dy < -.4;
-  body.x = Math.max(16, Math.min(WORLD.w - 16, body.x + ((right ? 1 : 0) - (left ? 1 : 0)) * 4 * dt));
-  body.vy = Math.max(-5, Math.min(9, body.vy + (jet ? -.45 : .42) * dt));
-  const ny = body.y + body.vy * dt;
-  // land on a ledge only when falling onto it from above (feet are 20px below centre)
-  const floor = LEDGES.find(([a, b, w]) => body.x > a && body.x < a + w && body.y + 20 <= b + 1 && ny + 20 >= b);
-  if (body.vy >= 0 && floor) { body.y = floor[1] - 20; body.vy = 0; }
-  else body.y = Math.max(24, ny);
+  const p = me(), dt = Math.min(now - lastFrame, 50) / 1000;
+  lastFrame = now;
+  if (!p?.alive) { body = null; return; }
+  const id = roomData.startedAt + ":" + p.deaths;
+  if (body?.id !== id) body = { id, x: p.x, y: p.y, vy: 0, fuel: 1, g: 3, m: 2 };
+  const dx = Math.max(-1, Math.min(1, (keys.d || keys.ArrowRight ? 1 : 0) - (keys.a || keys.ArrowLeft ? 1 : 0) + (touch?.dx || 0)));
+  const up = keys.w || keys.ArrowUp || keys[" "] || touch?.dy < -.4;
+  const down = keys.s || keys.ArrowDown || touch?.dy > .6;
+  const feet = body.y + 18;
+  body.vy = Math.min(600, body.vy + (up && body.fuel > 0 ? -900 : 900) * dt);
+  if (up) body.vy = Math.max(body.vy, -300);
+  body.fuel = Math.max(0, Math.min(1, body.fuel + (up ? -.45 : .35) * dt));
+  body.x = Math.max(16, Math.min(WORLD.w - 16, body.x + dx * 230 * dt));
+  body.y = Math.max(20, body.y + body.vy * dt);
+  // one-way landing: only when the feet cross a stone's top while falling
+  for (const [a, b, w, h] of STONES) {
+    if (body.vy >= 0 && (!down || b === 570) && body.x > a - 10 && body.x < a + w + 10 && feet <= b + 1 && body.y + 18 >= b) { body.y = b - 18; body.vy = 0; }
+  }
+  if (touch) { // touch: auto-aim at the nearest enemy
+    const foe = playerEntries().map(e => e[1]).filter(q => q.alive && q.team !== p.team).sort((a, b) => Math.hypot(a.x - body.x, a.y - body.y) - Math.hypot(b.x - body.x, b.y - body.y))[0];
+    if (foe) pointer = { x: foe.x, y: foe.y, down: pointer.down };
+  }
   const aim = Math.atan2(pointer.y - body.y, pointer.x - body.x);
-  if (pointer.down && now - lastShot > GUNS[gun].delay) shoot(aim, now);
-  if (now - lastWrite > 50 && (Math.abs(body.x - p.x) > .5 || Math.abs(body.y - p.y) > .5 || Math.abs(aim - p.aim) > .03 || gun !== p.gun)) {
+  if (pointer.down && now - lastShot > GUNS[gun][1]) shoot(aim, now);
+  if (now - lastWrite > 50) {
     lastWrite = now;
     update(playerPath(), { x: body.x, y: body.y, aim, gun }).catch(console.warn);
   }
 }
+function spawn(data) {
+  const id = uid + "_" + Math.random().toString(36).slice(2, 9);
+  set(ref(db, "rooms/" + roomCode + "/bullets/" + id), { owner: uid, createdAt: serverNow(), ...data }).catch(console.warn);
+}
 function shoot(aim, now) {
   lastShot = now;
-  const g = GUNS[gun], changes = {};
-  for (let i = 0; i < g.n; i++) {
-    const a = aim + (Math.random() - .5) * g.spread;
-    changes[uid + "_" + Math.random().toString(36).slice(2, 9)] = {
-      owner: uid, dmg: g.dmg, life: g.life, x: body.x + Math.cos(aim) * 14, y: body.y - 4 + Math.sin(aim) * 14,
-      vx: Math.cos(a) * g.speed, vy: Math.sin(a) * g.speed, createdAt: serverNow()
-    };
+  const [, , dmg, pellets, spread, speed] = GUNS[gun];
+  for (let i = 0; i < pellets; i++) {
+    const a = aim + (Math.random() - .5) * spread;
+    // starts at the body, so a muzzle poking past a stone cannot shoot through it
+    spawn({ x: body.x, y: body.y, vx: Math.cos(a) * speed, vy: Math.sin(a) * speed, dmg });
   }
-  update(ref(db, "rooms/" + roomCode + "/bullets"), changes).catch(console.warn);
+}
+function throwBomb(k) { // "g" grenade, "m" molotov
+  if (roomData?.status !== "playing" || !body || !me()?.alive || body[k] <= 0) return;
+  body[k]--;
+  const a = Math.atan2(pointer.y - body.y, pointer.x - body.x);
+  spawn({ k, x: body.x, y: body.y, vx: Math.cos(a) * 8, vy: Math.sin(a) * 8 });
 }
 // Host-only. Uses update() on changed fields: a whole-room transaction gets
 // cancelled whenever the host also writes its own movement or bullets.
 async function simulate(dt) {
   if (busy) return;
   busy = true;
-  const players = structuredClone(roomData.players || {}), changes = {};
-  const score = [...(roomData.teamScore || [0, 0])];
+  const players = structuredClone(roomData.players || {}), changes = {}, now = serverNow();
+  const hurt = (pid, dmg, owner) => {
+    const p = players[pid], by = players[owner];
+    if (!p.alive || (by && pid !== owner && by.team === p.team)) return; // no friendly fire
+    p.hp = Math.max(0, p.hp - dmg); p.alive = p.hp > 0;
+    const at = "players/" + pid + "/";
+    changes[at + "hp"] = p.hp; changes[at + "alive"] = p.alive;
+    if (p.alive) return;
+    changes[at + "deaths"] = p.deaths + 1; changes[at + "respawnAt"] = now + 3000;
+    if (by && pid !== owner) changes["players/" + owner + "/score"] = ++by.score;
+  };
+  const near = (x, y, r) => Object.entries(players).filter(([, p]) => Math.hypot(p.x - x, p.y - y) < r && clear(x, y, p.x, p.y));
   for (const [id, b] of Object.entries(roomData.bullets || {})) {
-    let { x, y } = b, gone = serverNow() - b.createdAt > b.life;
-    const steps = Math.ceil(dt / 16 * Math.hypot(b.vx, b.vy) / 10);
-    for (let s = 0; s < steps && !gone; s++) {
-      x += b.vx * dt / 16 / steps; y += b.vy * dt / 16 / steps;
-      gone = x < 0 || x > WORLD.w || y < 0 || y > WORLD.h || solid(x, y);
-      if (gone) break;
-      const hit = Object.entries(players).find(([pid, p]) => p.team !== players[b.owner]?.team && p.alive && Math.hypot(p.x - x, p.y - y) < 22);
-      if (!hit) continue;
-      const [pid, p] = hit;
-      p.hp = Math.max(0, p.hp - b.dmg); p.alive = p.hp > 0; gone = true;
-      changes["players/" + pid + "/hp"] = p.hp;
-      changes["players/" + pid + "/alive"] = p.alive;
-      if (!p.alive && players[b.owner]) {
-        changes["players/" + b.owner + "/score"] = ++players[b.owner].score;
-        score[players[b.owner].team]++;
-        changes.teamScore = score;
-        changes["players/" + pid + "/respawnAt"] = p.respawnAt = serverNow() + 3000;
-      }
+    const at = "bullets/" + id, age = now - b.createdAt;
+    if (b.k === "boom") { if (age > 300) changes[at] = null; continue; }
+    if (b.k === "fire") {
+      if (age > 5000) changes[at] = null;
+      else if (now - b.tick > 500) { changes[at + "/tick"] = now; for (const [pid] of near(b.x, b.y - 10, 65)) hurt(pid, 12, b.owner); }
+      continue;
     }
-    if (gone) changes["bullets/" + id] = null;
-    else { changes["bullets/" + id + "/x"] = x; changes["bullets/" + id + "/y"] = y; }
+    let { x, y, vx, vy } = b, gone = age > 2500, broke = false;
+    const f = dt / 16, steps = Math.ceil(dt / 8);
+    for (let s = 0; s < steps && !gone && !broke; s++) {
+      if (b.k) vy += .3 * f / steps;
+      const nx = x + vx * f / steps, ny = y + vy * f / steps;
+      if (nx < 0 || nx > WORLD.w) { if (b.k) vx = -vx; else gone = true; continue; }
+      if (inStone(nx, ny)) {
+        if (b.k === "m") broke = true;
+        else if (b.k === "g") { vy *= -.5; vx *= .7; }
+        else gone = true;
+        continue;
+      }
+      x = nx; y = ny;
+      if (b.k) continue;
+      const hit = Object.entries(players).find(([pid, p]) => pid !== b.owner && p.alive && p.team !== players[b.owner]?.team && Math.hypot(p.x - x, p.y - y) < 20);
+      if (hit) { hurt(hit[0], b.dmg, b.owner); gone = true; }
+    }
+    if (b.k === "g" && age > 2000) {
+      for (const [pid] of near(x, y, 110)) hurt(pid, 70, b.owner);
+      changes[at] = { k: "boom", owner: b.owner, x, y, createdAt: now };
+    } else if (broke) changes[at] = { k: "fire", owner: b.owner, x, y, createdAt: now, tick: 0 };
+    else if (gone) changes[at] = null;
+    else Object.assign(changes, { [at + "/x"]: x, [at + "/y"]: y, [at + "/vx"]: vx, [at + "/vy"]: vy });
   }
-  for (const [id, p] of Object.entries(players)) {
-    if (p.alive || !p.respawnAt || serverNow() < p.respawnAt) continue;
-    const spot = SPOTS[Math.floor(Math.random() * 4)];
-    for (const [k, v] of Object.entries({ x: spot[0], y: spot[1], hp: 100, alive: true, respawnAt: 0, spawn: serverNow() })) changes["players/" + id + "/" + k] = v;
+  const kills = [0, 0], count = [0, 0];
+  Object.entries(players).forEach(([pid, p], i) => {
+    if (p.uid !== pid) return;
+    kills[p.team] += p.score;
+    if (isStale(p)) return;
+    count[p.team]++;
+    if (!p.alive && p.respawnAt < now) {
+      const [x, y] = SPOTS[(p.team + 2 * (p.deaths % 2)) % 4];
+      Object.assign(changes, { ["players/" + pid + "/alive"]: true, ["players/" + pid + "/hp"]: 100, ["players/" + pid + "/x"]: x, ["players/" + pid + "/y"]: y });
+    }
+  });
+  const over = kills[0] >= 10 || kills[1] >= 10 || now - roomData.startedAt > 180000 || !count[0] || !count[1];
+  if (over) {
+    changes.status = "finished";
+    const w = !count[0] ? 1 : !count[1] ? 0 : kills[0] === kills[1] ? -1 : kills[0] > kills[1] ? 0 : 1;
+    changes.winner = w < 0 ? "draw" : TEAMS[w][0];
   }
-  const active = [0, 1].map(t => Object.values(players).some(p => p.team === t && !isStale(p)));
-  const winner = score.findIndex((n, t) => n >= GOAL || !active[1 - t]);
-  if (winner >= 0) { changes.status = "finished"; changes.winner = winner; }
   try { if (Object.keys(changes).length) await update(roomPath(), changes); }
   catch (e) { message("gameMessage", readableError(e)); }
   finally { busy = false; }
 }
-function circle(x, y, r, color) { ctx.beginPath(); ctx.fillStyle = color; ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
 function poly(color, ...pts) {
-  ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
-  ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+  ctx.fillStyle = color; ctx.beginPath();
+  for (let i = 0; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+  ctx.closePath(); ctx.fill();
 }
-function soldier(id, p) {
-  const at = id === uid && body ? body : p, a = anim[id] ||= { x: at.x, y: at.y, step: 0 };
-  const moved = at.x - a.x, air = !LEDGES.some(([l, t, w]) => at.x > l && at.x < l + w && Math.abs(at.y + 20 - t) < 3);
-  a.step += Math.abs(moved) * .12; a.x = at.x; a.y = at.y;
-  const swing = air ? 4 : Math.sin(a.step) * 7, face = Math.cos(p.aim) < 0 ? -1 : 1, c = COLORS[p.team];
-  const dark = p.team ? "#2766b0" : "#a93442", g = GUNS[p.gun] || GUNS[0];
-  ctx.save(); ctx.translate(at.x, at.y); ctx.scale(face, 1);
-  if (air) poly(Math.random() < .5 ? "#ffd23f" : "#ff7b25", [-14, 7], [-8, 7], [-11, 18 + Math.random() * 10]);
-  poly("#59616e", [-15, -9], [-7, -11], [-7, 8], [-15, 6]);                 // jetpack
-  for (const k of [-1, 1]) poly(k < 0 ? "#252b36" : "#343c4a", [-5, 5], [2, 5], [k * swing + 3, 20], [k * swing - 4, 20]); // legs
-  poly(c, [-9, -10], [3, -11], [1, 7], [-7, 7]); poly(dark, [3, -11], [9, -7], [6, 7], [1, 7]); // torso facets
-  poly("#f1c08c", [-6, -21], [5, -21], [7, -13], [1, -10], [-5, -13]);
-  poly(c, [-9, -19], [-5, -27], [4, -27], [9, -19]); poly(dark, [4, -27], [9, -19], [2, -19]);   // helmet
-  poly("#111", [2, -18], [5, -18], [5, -15], [2, -15]);
-  ctx.translate(0, -4); ctx.rotate(Math.atan2(Math.sin(p.aim), Math.abs(Math.cos(p.aim))));
-  poly("#c9d1dc", [0, -3], [g.len, -3], [g.len, 1], [8, 2], [6, 8], [2, 8], [2, 3]);              // gun
-  poly("#f1c08c", [6, 0], [12, 0], [12, 5], [6, 5]);
+function soldier(p, x, y, mine) {
+  const t = performance.now() / 90, step = Math.abs(x - (p.lx ?? x)) > .1 || keys.a || keys.d ? Math.sin(t) * 6 : 0;
+  const face = Math.cos(p.aim) < 0 ? -1 : 1;
+  ctx.save(); ctx.translate(x, y);
+  poly("#26303f", -7,6, -1,6, -3+step,18, -10+step,18);
+  poly("#1a222e", 1,6, 7,6, 10-step,18, 3-step,18);
+  poly(p.color, -11,-8, 9,-9, 8,8, -8,8);
+  poly("#ffffff40", -11,-8, 9,-9, -8,8);
+  poly("#e8b48c", -6,-20, 6,-21, 8,-12, 0,-8, -7,-12);
+  poly(p.color, -9,-18, -4,-27, 6,-26, 10,-18);
+  poly("#0b1422", face*2,-17, face*7,-17, face*6,-14, face*2,-14);
+  ctx.rotate(p.aim); ctx.scale(1, face);
+  const len = [22, 17, 20, 32][p.gun || 0];
+  poly("#aab4c4", 2,-3, len,-3, len,1, 2,3);
+  poly("#4a5568", 4,1, 10,1, 8,9, 4,9);
   ctx.restore();
-  ctx.textAlign = "center"; ctx.font = "bold 11px monospace"; ctx.fillStyle = id === uid ? "#ffe18b" : "#fff";
-  ctx.fillText(p.name.slice(0, 9), at.x, at.y - 39);
-  ctx.fillStyle = "#263247"; ctx.fillRect(at.x - 17, at.y - 35, 34, 4);
-  ctx.fillStyle = c; ctx.fillRect(at.x - 17, at.y - 35, 34 * p.hp / 100, 4);
+  ctx.fillStyle = mine ? "#ffe18b" : "#fff"; ctx.font = "bold 11px system-ui"; ctx.textAlign = "center";
+  ctx.fillText(p.name.slice(0, 9), x, y - 37);
+  ctx.fillStyle = "#263247"; ctx.fillRect(x - 17, y - 34, 34, 4);
+  ctx.fillStyle = p.color; ctx.fillRect(x - 17, y - 34, 34 * p.hp / 100, 4);
 }
 function draw() {
-  poly("#182a4d", [0, 0], [960, 0], [960, 600], [0, 600]);
-  poly("#233b63", [0, 600], [0, 390], [170, 250], [330, 430], [520, 270], [700, 420], [850, 290], [960, 380], [960, 600]);
-  poly("#2b4a6f", [0, 600], [0, 500], [240, 390], [430, 520], [660, 410], [960, 510], [960, 600]);
-  for (const [x, y, w, h] of LEDGES) {
-    poly("#7b5137", [x, y], [x + w, y], [x + w - 10, y + h], [x + 10, y + h]);
-    poly("#6fbf4a", [x, y], [x + w, y], [x + w - 4, y + 6], [x + 4, y + 6]);
+  poly("#152238", 0,0, 960,0, 960,600, 0,600);
+  poly("#1c2d49", 0,600, 0,380, 170,240, 330,420, 520,210, 720,400, 850,280, 960,370, 960,600);
+  poly("#243a5c", 0,600, 0,490, 240,370, 420,520, 650,390, 960,510, 960,600);
+  for (const [x, y, w, h] of STONES) {
+    poly("#6b7280", x,y, x+w,y, x+w-8,y+h, x+8,y+h);
+    poly("#4b5262", x+w*.4,y, x+w,y, x+w-8,y+h, x+w*.55,y+h);
+    poly("#7ccf6b", x,y, x+w,y, x+w-4,y+6, x+4,y+6);
   }
-  for (const b of Object.values(roomData.bullets || {})) poly("#ffe18b", [b.x - b.vx, b.y - b.vy], [b.x + 3, b.y - 2], [b.x + 2, b.y + 3]);
-  for (const [id, p] of playerEntries()) if (p.alive) soldier(id, p);
-  ctx.textAlign = "center"; ctx.font = "bold 22px monospace"; ctx.fillStyle = "#fff";
-  ctx.fillText("RED " + (roomData.teamScore?.[0] || 0) + "  :  " + (roomData.teamScore?.[1] || 0) + " BLUE", 480, 30);
-  ctx.textAlign = "left"; ctx.font = "bold 14px monospace";
-  ctx.fillText("GUN: " + GUNS[gun].name + "  (1-4 / tap here)", 14, 28);
-  if (me() && !me().alive) { ctx.textAlign = "center"; ctx.fillText("RESPAWNING…", 480, 300); }
+  for (const b of Object.values(roomData.bullets || {})) {
+    const { x, y } = b;
+    if (b.k === "fire") for (let i = -3; i <= 3; i++) poly(i % 2 ? "#ffb02e" : "#ff5a2a", x+i*17-10,y, x+i*17,y-18-Math.random()*16, x+i*17+10,y);
+    else if (b.k === "boom") poly("#ffd35acc", x-90,y, x-30,y-30, x,y-90, x+30,y-30, x+90,y, x+30,y+30, x,y+90, x-30,y+30);
+    else if (b.k) poly(b.k === "g" ? "#6fbf4a" : "#ff7a2a", x-5,y, x,y-7, x+5,y, x,y+6);
+    else poly("#ffe18b", x-3,y, x,y-3, x+3,y, x,y+3);
+  }
+  const score = [0, 0];
+  for (const [id, p] of playerEntries()) {
+    score[p.team] += p.score;
+    const mine = id === uid;
+    if (p.alive) soldier(p, mine && body ? body.x : p.x, mine && body ? body.y : p.y, mine);
+  }
+  const left = Math.max(0, Math.ceil(180 - (serverNow() - roomData.startedAt) / 1000));
+  ctx.font = "bold 18px system-ui"; ctx.textAlign = "center"; ctx.fillStyle = "#fff";
+  ctx.fillText("BLUE " + score[0] + "   " + Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") + "   " + score[1] + " ORANGE", 480, 26);
+  ctx.textAlign = "left"; ctx.font = "bold 13px system-ui";
+  if (body) {
+    ctx.fillText(GUNS[gun][0] + "   Grenade " + body.g + "   Molly " + body.m, 12, 24);
+    ctx.fillStyle = "#ffb02e"; ctx.fillRect(12, 32, 100 * body.fuel, 6);
+  } else if (me() && !me().alive) ctx.fillText("Respawning…", 12, 24);
 }
 function point(e) {
   const r = canvas.getBoundingClientRect();
@@ -348,14 +402,14 @@ window.addEventListener("keydown", e => {
   if (e.target?.tagName === "INPUT") return; // allow spaces in names
   if (e.key.startsWith("Arrow") || e.key === " ") e.preventDefault();
   keys[keyName(e)] = true;
-  if (GUNS[e.key - 1]) gun = e.key - 1;
+  if (!e.repeat && "1234".includes(e.key)) gun = e.key - 1;
+  if (!e.repeat && (keyName(e) === "g" || keyName(e) === "f")) throwBomb(keyName(e) === "g" ? "g" : "m");
 });
 window.addEventListener("keyup", e => { keys[keyName(e)] = false; });
 window.addEventListener("blur", () => { keys = {}; });
 canvas.addEventListener("pointerdown", e => {
   canvas.setPointerCapture(e.pointerId);
   const at = point(e);
-  if (at.x < 260 && at.y < 50) { gun = (gun + 1) % GUNS.length; return; }
   pointer = { ...at, down: true };
   if (e.pointerType === "touch") touch = { sx: e.clientX, sy: e.clientY, dx: 0, dy: 0 };
 });
@@ -380,6 +434,15 @@ $("copyCodeBtn").addEventListener("click", async () => {
 $("playerName").value = localStorage.getItem("shootoutName") || "";
 $("playerName").addEventListener("change", e => localStorage.setItem("shootoutName", cleanName(e.target.value)));
 
+// on-screen buttons for phones, and updated help text
+const bar = document.createElement("div");
+for (const [label, act] of [["SWAP GUN", () => { gun = (gun + 1) % GUNS.length; }], ["GRENADE (G)", () => throwBomb("g")], ["MOLLY (F)", () => throwBomb("m")]]) {
+  const b = document.createElement("button");
+  b.className = "button secondary"; b.textContent = label; b.addEventListener("click", act); bar.append(b);
+}
+canvas.parentElement?.after(bar);
+const help = document.querySelector?.(".controls");
+if (help) help.textContent = "A/D move · W or Space jetpack · S drop down · Mouse aim and shoot · 1–4 guns · G grenade · F molly · First team to 10 kills wins.";
 function status(ok, text) { $("connectionDot").style.background = ok ? "#55e0d0" : "#ff9c54"; $("connectionText").textContent = text; }
 const showStatus = () => status(online && !!uid, online && uid ? "Connected to multiplayer" : "Connecting…");
 try {
