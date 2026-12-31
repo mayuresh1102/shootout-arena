@@ -17,16 +17,19 @@ const $ = id => document.getElementById(id);
 const COLORS = ["#ff5f6d", "#4da3ff", "#ff9c54", "#55e0d0"];
 const TEAM = ["RED", "BLUE"], GOAL = 10;
 // speed px per 16ms, delay ms between shots, pellets, spread radians, bullet life ms
-const SPOTS = [[60,540],[900,540],[60,200],[900,200]];
+const SPOTS = [[70,672],[1210,672],[160,322],[1120,322]];
 const TEAMS = [["BLUE","#3fb8ff"],["ORANGE","#ff8a3d"]];
 // Stones: pass through from below and sides, land on top, block bullets and blasts. Last one is the ground.
-const STONES = [[110,460,200,28],[650,460,200,28],[380,370,200,30],[30,260,180,26],[750,260,180,26],[330,170,110,24],[520,170,110,24],[0,570,960,30]];
+const LEDGES = [[140,560,220,26],[920,560,220,26],[510,470,260,28],[60,340,200,26],[1020,340,200,26],[340,240,180,24],[760,240,180,24],[550,130,180,24],[0,690,1280,30]];
+const WALLS = [[420,560,32,130],[828,560,32,130],[624,280,32,190],[300,440,28,120],[952,440,28,120]]; // solid from every side
+const STONES = [...LEDGES, ...WALLS];
+const MAG = [30, 40, 6, 5], RELOAD = [1500, 1800, 2200, 2500];
 // name, delay ms, damage, pellets, spread, speed
 const GUNS = [["RIFLE",170,18,1,.04,11],["SMG",90,9,1,.12,10],["SHOTGUN",750,13,6,.3,9],["SNIPER",1200,75,1,0,19]];
 const inStone = (x, y) => STONES.some(([a, b, w, h]) => x >= a && x <= a + w && y >= b && y <= b + h);
 const clear = (x, y, u, v) => { for (let i = 1; i < 20; i++) if (inStone(x + (u - x) * i / 20, y + (v - y) * i / 20)) return false; return true; };
 let body = null, gun = 0, lastFrame = 0;
-const WORLD = { w: 960, h: 600 };
+const WORLD = { w: 1280, h: 720 };
 const MAX_PLAYERS = 4, TIMEOUT = 90000;
 let auth, db, uid = null, roomCode = null, roomData = null, isHost = false;
 let unsubscribeRoom = null, frameId = null, heartbeat = null;
@@ -222,7 +225,7 @@ function movePlayer(now) {
   lastFrame = now;
   if (!p?.alive) { body = null; return; }
   const id = roomData.startedAt + ":" + p.deaths;
-  if (body?.id !== id) body = { id, x: p.x, y: p.y, vy: 0, fuel: 1, g: 3, m: 2 };
+  if (body?.id !== id) body = { id, x: p.x, y: p.y, vy: 0, fuel: 1, g: 3, m: 2, ammo: [...MAG], reload: 0, rg: 0 };
   const dx = Math.max(-1, Math.min(1, (keys.d || keys.ArrowRight ? 1 : 0) - (keys.a || keys.ArrowLeft ? 1 : 0) + (touch?.dx || 0)));
   const up = keys.w || keys.ArrowUp || keys[" "] || touch?.dy < -.4;
   const down = keys.s || keys.ArrowDown || touch?.dy > .6;
@@ -231,17 +234,25 @@ function movePlayer(now) {
   if (up) body.vy = Math.max(body.vy, -300);
   body.fuel = Math.max(0, Math.min(1, body.fuel + (up ? -.45 : .35) * dt));
   body.x = Math.max(16, Math.min(WORLD.w - 16, body.x + dx * 230 * dt));
+  const overlaps = ([a, b, w, h]) => body.x + 12 > a && body.x - 12 < a + w && body.y + 18 > b && body.y - 18 < b + h;
+  for (const r of WALLS) if (overlaps(r)) body.x = body.x < r[0] + r[2] / 2 ? r[0] - 12 : r[0] + r[2] + 12;
   body.y = Math.max(20, body.y + body.vy * dt);
+  for (const r of WALLS) if (overlaps(r)) {
+    body.y = body.vy < 0 ? r[1] + r[3] + 18 : r[1] - 18; body.vy = 0;
+  }
   // one-way landing: only when the feet cross a stone's top while falling
-  for (const [a, b, w, h] of STONES) {
-    if (body.vy >= 0 && (!down || b === 570) && body.x > a - 10 && body.x < a + w + 10 && feet <= b + 1 && body.y + 18 >= b) { body.y = b - 18; body.vy = 0; }
+  for (const [a, b, w, h] of LEDGES) {
+    if (body.vy >= 0 && (!down || b === 690) && body.x > a - 10 && body.x < a + w + 10 && feet <= b + 1 && body.y + 18 >= b) { body.y = b - 18; body.vy = 0; }
   }
   if (touch) { // touch: auto-aim at the nearest enemy
     const foe = playerEntries().map(e => e[1]).filter(q => q.alive && q.team !== p.team).sort((a, b) => Math.hypot(a.x - body.x, a.y - body.y) - Math.hypot(b.x - body.x, b.y - body.y))[0];
     if (foe) pointer = { x: foe.x, y: foe.y, down: pointer.down };
   }
   const aim = Math.atan2(pointer.y - body.y, pointer.x - body.x);
-  if (pointer.down && now - lastShot > GUNS[gun][1]) shoot(aim, now);
+  if (body.reload > 0 && body.rg !== gun) body.reload = 0; // switching guns cancels
+  if (body.reload > 0 && (body.reload -= dt * 1000) <= 0) body.ammo[gun] = MAG[gun];
+  if (!body.ammo[gun]) reload();
+  if (pointer.down && body.reload <= 0 && body.ammo[gun] > 0 && now - lastShot > GUNS[gun][1]) { body.ammo[gun]--; shoot(aim, now); }
   if (now - lastWrite > 50) {
     lastWrite = now;
     update(playerPath(), { x: body.x, y: body.y, aim, gun }).catch(console.warn);
@@ -259,6 +270,10 @@ function shoot(aim, now) {
     // starts at the body, so a muzzle poking past a stone cannot shoot through it
     spawn({ x: body.x, y: body.y, vx: Math.cos(a) * speed, vy: Math.sin(a) * speed, dmg });
   }
+}
+function reload() {
+  if (!body || body.reload > 0 || body.ammo[gun] === MAG[gun]) return;
+  body.reload = RELOAD[gun]; body.rg = gun;
 }
 function throwBomb(k) { // "g" grenade, "m" molotov
   if (roomData?.status !== "playing" || !body || !me()?.alive || body[k] <= 0) return;
@@ -299,7 +314,7 @@ async function simulate(dt) {
       if (nx < 0 || nx > WORLD.w) { if (b.k) vx = -vx; else gone = true; continue; }
       if (inStone(nx, ny)) {
         if (b.k === "m") broke = true;
-        else if (b.k === "g") { vy *= -.5; vx *= .7; }
+        else if (b.k === "g") { if (inStone(nx, y)) vx *= -.6; else { vy *= -.5; vx *= .7; } }
         else gone = true;
         continue;
       }
@@ -363,13 +378,20 @@ function soldier(p, x, y, mine) {
   ctx.fillStyle = p.color; ctx.fillRect(x - 17, y - 34, 34 * p.hp / 100, 4);
 }
 function draw() {
-  poly("#152238", 0,0, 960,0, 960,600, 0,600);
+  poly("#152238", 0,0, WORLD.w,0, WORLD.w,WORLD.h, 0,WORLD.h);
+  ctx.save(); ctx.scale(WORLD.w / 960, WORLD.h / 600);
   poly("#1c2d49", 0,600, 0,380, 170,240, 330,420, 520,210, 720,400, 850,280, 960,370, 960,600);
   poly("#243a5c", 0,600, 0,490, 240,370, 420,520, 650,390, 960,510, 960,600);
-  for (const [x, y, w, h] of STONES) {
+  ctx.restore();
+  for (const [x, y, w, h] of LEDGES) {
     poly("#6b7280", x,y, x+w,y, x+w-8,y+h, x+8,y+h);
     poly("#4b5262", x+w*.4,y, x+w,y, x+w-8,y+h, x+w*.55,y+h);
     poly("#7ccf6b", x,y, x+w,y, x+w-4,y+6, x+4,y+6);
+  }
+  for (const [x, y, w, h] of WALLS) {
+    poly("#8b7d6b", x,y, x+w,y, x+w,y+h, x,y+h);
+    poly("#665a4c", x+w*.55,y, x+w,y, x+w,y+h, x+w*.55,y+h);
+    for (let k = y + 24; k < y + h; k += 24) poly("#4a4136", x,k, x+w,k, x+w,k+3, x,k+3);
   }
   for (const b of Object.values(roomData.bullets || {})) {
     const { x, y } = b;
@@ -386,10 +408,10 @@ function draw() {
   }
   const left = Math.max(0, Math.ceil(180 - (serverNow() - roomData.startedAt) / 1000));
   ctx.font = "bold 18px system-ui"; ctx.textAlign = "center"; ctx.fillStyle = "#fff";
-  ctx.fillText("BLUE " + score[0] + "   " + Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") + "   " + score[1] + " ORANGE", 480, 26);
+  ctx.fillText("BLUE " + score[0] + "   " + Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") + "   " + score[1] + " ORANGE", WORLD.w / 2, 26);
   ctx.textAlign = "left"; ctx.font = "bold 13px system-ui";
   if (body) {
-    ctx.fillText(GUNS[gun][0] + "   Grenade " + body.g + "   Molly " + body.m, 12, 24);
+    ctx.fillText(GUNS[gun][0] + "  " + (body.reload > 0 ? "RELOADING…" : body.ammo[gun] + "/" + MAG[gun] + " (R)") + "   Grenade " + body.g + "   Molly " + body.m, 12, 24);
     ctx.fillStyle = "#ffb02e"; ctx.fillRect(12, 32, 100 * body.fuel, 6);
   } else if (me() && !me().alive) ctx.fillText("Respawning…", 12, 24);
 }
@@ -402,6 +424,7 @@ window.addEventListener("keydown", e => {
   if (e.target?.tagName === "INPUT") return; // allow spaces in names
   if (e.key.startsWith("Arrow") || e.key === " ") e.preventDefault();
   keys[keyName(e)] = true;
+  if (!e.repeat && keyName(e) === "r") reload();
   if (!e.repeat && "1234".includes(e.key)) gun = e.key - 1;
   if (!e.repeat && (keyName(e) === "g" || keyName(e) === "f")) throwBomb(keyName(e) === "g" ? "g" : "m");
 });
@@ -434,15 +457,20 @@ $("copyCodeBtn").addEventListener("click", async () => {
 $("playerName").value = localStorage.getItem("shootoutName") || "";
 $("playerName").addEventListener("change", e => localStorage.setItem("shootoutName", cleanName(e.target.value)));
 
+// bigger play area
+canvas.width = WORLD.w; canvas.height = WORLD.h;
+const style = document.createElement("style");
+style.textContent = ".app-shell{width:calc(100% - 20px);max-width:1800px}#gameScreen{padding:12px 0}.game-layout{grid-template-columns:1fr}canvas{width:auto;max-width:100%;max-height:85vh;margin:auto}:fullscreen canvas{max-height:100vh}";
+document.head?.append(style);
 // on-screen buttons for phones, and updated help text
 const bar = document.createElement("div");
-for (const [label, act] of [["SWAP GUN", () => { gun = (gun + 1) % GUNS.length; }], ["GRENADE (G)", () => throwBomb("g")], ["MOLLY (F)", () => throwBomb("m")]]) {
+for (const [label, act] of [["SWAP GUN", () => { gun = (gun + 1) % GUNS.length; }], ["RELOAD (R)", reload], ["FULL SCREEN", () => canvas.parentElement?.requestFullscreen?.()], ["GRENADE (G)", () => throwBomb("g")], ["MOLLY (F)", () => throwBomb("m")]]) {
   const b = document.createElement("button");
   b.className = "button secondary"; b.textContent = label; b.addEventListener("click", act); bar.append(b);
 }
 canvas.parentElement?.after(bar);
 const help = document.querySelector?.(".controls");
-if (help) help.textContent = "A/D move · W or Space jetpack · S drop down · Mouse aim and shoot · 1–4 guns · G grenade · F molly · First team to 10 kills wins.";
+if (help) help.textContent = "A/D move · W or Space jetpack · S drop down · Mouse aim and shoot · 1–4 guns · R reload · G grenade · F molly · First team to 10 kills wins.";
 function status(ok, text) { $("connectionDot").style.background = ok ? "#55e0d0" : "#ff9c54"; $("connectionText").textContent = text; }
 const showStatus = () => status(online && !!uid, online && uid ? "Connected to multiplayer" : "Connecting…");
 try {
